@@ -1,6 +1,6 @@
 """
 Signaux XAUUSD -> Telegram (aucune dépendance externe, Python 3 standard).
-Stratégie : MA200 M15/H1, zone Fibonacci 56-74, RSI + bougies de confirmation.
+Stratégie : MA200 M15/H1, structure sommets/creux, zone Fibonacci 56-74, RSI + bougies.
 1 point = 1,00 $ sur l'or.
 """
 import os, json, urllib.request, urllib.parse
@@ -12,12 +12,13 @@ MA_LEN = 200            # moyenne mobile simple
 RSI_LEN = 14
 RSI_MA_LEN = 14         # moyenne mobile (SMA) du RSI
 DOJI_RATIO = 0.45       # doji : corps <= 45 % de la bougie
-MIN_SWING = 20.0        # mouvement minimum pour le Fibonacci (points)
+MIN_SWING = 20.0        # élan minimum pour mesurer le Fibonacci (points)
 FIB_LO, FIB_HI = 0.56, 0.74
 FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1
 FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1
+SWING_MIN = 10.0        # taille minimale d'un « mouvement » (sommet ou creux), en points
+BARS_AFTER_LOW = 8      # le signal doit venir dans les 8 bougies (2 h) après le creux du repli
 CROSS_WINDOW = 3        # le croisement RSI doit dater de 3 bougies max
-PIVOT = 3               # force des points hauts/bas (bougies de chaque côté)
 COOLDOWN_BARS = 4       # pas 2 signaux de même sens à moins de 4 bougies M15
 STATE_FILE = "last_signal.json"
 # ================================================
@@ -80,8 +81,10 @@ def trend_h1(h1):
 
 
 def replay_trend(m15, ma15, h1, h1tr):
-    """Rejoue l'historique pour retrouver l'état de tendance (1 haussier, -1 baissier)."""
-    state, j, h = None, -1, None
+    """Rejoue l'historique : tendance M15 (1 haussier, -1 baissier) avec cassures validées.
+    Retourne aussi `start` : index de la bougie où le marché actuel a commencé
+    (cassure validée), ou None si aucune cassure dans l'historique."""
+    state, j, h, start = None, -1, None, None
     for i, b in enumerate(m15):
         if ma15[i] is None:
             continue
@@ -95,65 +98,83 @@ def replay_trend(m15, ma15, h1, h1tr):
             continue
         new = -state
         thr = FLIP_AGAINST_H1 if (h is None or new != h) else FLIP_WITH_H1
-        if state == 1 and d < -thr:
-            state = -1
-        elif state == -1 and d > thr:
-            state = 1
-    return state, h
+        if (state == 1 and d < -thr) or (state == -1 and d > thr):
+            state, start = new, i
+    return state, h, start
 
 
 def mirror(bars):
-    """Miroir des prix : permet de coder uniquement la logique BUY (SELL = miroir)."""
+    """Miroir des prix : on code uniquement la logique BUY (SELL = miroir)."""
     return [{"t": b["t"], "o": -b["o"], "h": -b["l"], "l": -b["h"], "c": -b["c"]}
             for b in bars]
 
 
-def pivots_low(bars):
-    idx = []
-    for i in range(PIVOT, len(bars) - PIVOT):
-        l = bars[i]["l"]
-        if all(l < bars[i - j]["l"] and l <= bars[i + j]["l"] for j in range(1, PIVOT + 1)):
-            idx.append(i)
-    return idx
+def zigzag(bars, sw=SWING_MIN):
+    """Détecte les sommets (H) et creux (L) des mouvements d'au moins `sw` points.
+    Liste [index, prix, 'H'/'L'] ; le dernier point est provisoire (extrême en cours)."""
+    pts, direction, hi, lo = [], 0, 0, 0
+    for i, b in enumerate(bars):
+        if direction == 0:
+            if b["h"] > bars[hi]["h"]:
+                hi = i
+            if b["l"] < bars[lo]["l"]:
+                lo = i
+            if bars[hi]["h"] - bars[lo]["l"] >= sw:
+                if hi > lo:
+                    pts = [[lo, bars[lo]["l"], "L"], [hi, bars[hi]["h"], "H"]]
+                    direction = 1
+                else:
+                    pts = [[hi, bars[hi]["h"], "H"], [lo, bars[lo]["l"], "L"]]
+                    direction = -1
+        elif direction == 1:
+            if b["h"] > pts[-1][1]:
+                pts[-1] = [i, b["h"], "H"]
+            elif pts[-1][1] - b["l"] >= sw:
+                pts.append([i, b["l"], "L"])
+                direction = -1
+        else:
+            if b["l"] < pts[-1][1]:
+                pts[-1] = [i, b["l"], "L"]
+            elif b["h"] - pts[-1][1] >= sw:
+                pts.append([i, b["h"], "H"])
+                direction = 1
+    return pts
 
 
-def high_lock(bars):
-    """Règle des sommets (version BUY) : si le dernier sommet est plus bas que le
-    précédent, on bloque les signaux jusqu'à ce qu'un prix dépasse le sommet précédent.
-    Retourne le niveau à dépasser, ou None si rien n'est bloqué."""
-    last_pivot, lock = None, None
-    for t in range(len(bars)):
-        i = t - PIVOT
-        if i >= PIVOT:
-            h = bars[i]["h"]
-            if all(h > bars[i - j]["h"] and h >= bars[i + j]["h"] for j in range(1, PIVOT + 1)):
-                if last_pivot is not None and h < last_pivot and lock is None:
-                    lock = last_pivot
-                last_pivot = h
-        if lock is not None and bars[t]["h"] > lock:
-            lock = None
-    return lock
-
-
-def find_fib(bars):
-    """1ère confirmation : le prix est entré dans la zone 56-74 d'un mouvement >= 20 pts."""
+def setup(bars, start):
+    """Structure + 1ère confirmation (version BUY). Retourne (infos, None) ou (None, raison).
+    Mouvement k = (sommet H_k, creux L_k du repli qui suit). Le repli en cours est comparé
+    au mouvement précédent (H_k-1, L_k-1) : il faut H_k > H_k-1 ET L_k > L_k-1.
+    Le Fibonacci se mesure sur l'élan L_k-1 -> H_k (au moins 20 points)."""
+    pts = zigzag(bars)
     t = len(bars) - 1
-    for il in reversed(pivots_low(bars)[-6:]):
-        L = bars[il]["l"]
-        seg = bars[il:]
-        if min(b["l"] for b in seg) < L:
-            continue
-        k = max(range(len(seg)), key=lambda x: seg[x]["h"])
-        H, ih = seg[k]["h"], il + k
-        R = H - L
-        if R < MIN_SWING:
-            continue
-        lo, hi = H - FIB_HI * R, H - FIB_LO * R
-        touched = [i for i in range(ih + 1, t + 1)
-                   if bars[i]["l"] <= hi and bars[i]["h"] >= lo]
-        if touched:
-            return {"L": L, "H": H, "R": R, "lo": lo, "hi": hi}
-    return None
+    core = pts if pts and pts[-1][2] == "L" else pts[:-1]
+    if len(core) < 3:
+        return None, "Pas assez de mouvements détectés."
+    Lk, Hk, Lp = core[-1], core[-2], core[-3]
+    Hp = core[-4] if len(core) >= 4 else None
+    if pts[-1][2] == "H" and pts[-1][1] > Hk[1]:
+        return None, "Le prix a déjà dépassé le sommet : plus de repli à jouer."
+    if t - Lk[0] > BARS_AFTER_LOW:
+        return None, "Le creux du repli est trop ancien."
+    R = Hk[1] - Lp[1]
+    if R < MIN_SWING:
+        return None, "Élan de %.1f points : moins de %.0f." % (R, MIN_SWING)
+    if Lk[1] <= Lp[1]:
+        return None, "Le creux du repli (%.2f) est sous le départ de l'élan (%.2f)." % (Lk[1], Lp[1])
+    lo, hi = Hk[1] - FIB_HI * R, Hk[1] - FIB_LO * R
+    if Lk[1] > hi:
+        return None, "Le repli n'a pas atteint la zone Fibonacci 56-74 %."
+    # Logique sommets / creux de plus en plus hauts
+    dans_le_marche = Hp is not None and (start is None or Hp[0] >= start)
+    if dans_le_marche:
+        if not (Hk[1] > Hp[1] and Lk[1] > Lp[1]):
+            return None, ("Mouvement invalide : sommet %.2f (précédent %.2f), creux %.2f "
+                          "(précédent %.2f)." % (Hk[1], Hp[1], Lk[1], Lp[1]))
+    elif start is None:
+        return None, "Historique insuffisant pour juger la structure."
+    # sinon : 1er mouvement du nouveau marché après cassure validée -> autorisé
+    return {"H": Hk[1], "L": Lk[1], "Lp": Lp[1], "R": R, "lo": lo, "hi": hi}, None
 
 
 def pattern(bars):
@@ -196,8 +217,8 @@ def main():
         print("Message de test envoyé.")
         return
 
-    m15 = closed_only(fetch("15min", 1200), timedelta(minutes=15))
-    h1 = closed_only(fetch("1h", 600), timedelta(hours=1))
+    m15 = closed_only(fetch("15min", 2500), timedelta(minutes=15))
+    h1 = closed_only(fetch("1h", 1000), timedelta(hours=1))
     last = m15[-1]
     if datetime.now(timezone.utc) - (last["t"] + timedelta(minutes=15)) > timedelta(minutes=40):
         print("Marché fermé / données anciennes, rien à faire.")
@@ -205,7 +226,7 @@ def main():
 
     closes = [b["c"] for b in m15]
     ma15 = sma(closes, MA_LEN)
-    state, h1dir = replay_trend(m15, ma15, h1, trend_h1(h1))
+    state, h1dir, start = replay_trend(m15, ma15, h1, trend_h1(h1))
     if state is None or ma15[-1] is None:
         print("Pas assez d'historique.")
         return
@@ -221,23 +242,17 @@ def main():
         print("Prix du mauvais côté de la MA200 : pas de signal.")
         return
 
-    full = m15 if state == 1 else mirror(m15)
-    lock = high_lock(full[-600:])
-    if lock is not None:
-        print("Sommet plus bas que le précédent : attente d'un dépassement de %.2f." % (state * lock))
-        return
-
-    bars = full[-250:]
-    fib = find_fib(bars)
+    bars = m15 if state == 1 else mirror(m15)
+    fib, why = setup(bars, start)
     if not fib:
-        print("Pas de zone Fibonacci 56-74 validée.")
+        print(why)
         return
     pat = pattern(bars)
     if not pat:
-        print("Pas de figure de confirmation sur la dernière bougie.")
+        print("Structure et Fibonacci validés, mais pas de figure de confirmation.")
         return
 
-    r, rm = rsi(closes, RSI_LEN), None
+    r = rsi(closes, RSI_LEN)
     rm = sma(r, RSI_MA_LEN)
     if r[-1] is None or rm[-1] is None:
         return
@@ -258,17 +273,18 @@ def main():
             return
 
     z = sorted([state * fib["lo"], state * fib["hi"]])
-    swing = sorted([state * fib["L"], state * fib["H"]])
     emoji = "🟢" if side == "BUY" else "🔴"
     msg = ("%s SIGNAL %s XAUUSD\n"
            "Prix : %.2f (clôture M15 %s UTC)\n"
            "MA200 M15 : %.2f | H1 : %s\n"
-           "Zone Fibo 56-74 : %.2f - %.2f (mouvement %.1f pts)\n"
+           "Mouvement : sommet %.2f, creux %.2f (élan %.1f pts depuis %.2f)\n"
+           "Zone Fibo 56-74 : %.2f - %.2f\n"
            "Confirmation %s : %s\n"
            "RSI : %.1f / sa moyenne %.1f") % (
         emoji, side, price, last["t"].strftime("%d/%m %H:%M"), ma,
         {1: "haussier", -1: "baissier", None: "?"}[h1dir],
-        z[0], z[1], fib["R"], kind, pat, r[-1], rm[-1])
+        state * fib["H"], state * fib["L"], fib["R"], state * fib["Lp"],
+        z[0], z[1], kind, pat, r[-1], rm[-1])
     telegram(msg)
     st[side] = last["t"].isoformat()
     with open(STATE_FILE, "w") as f:
@@ -278,3 +294,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+        
