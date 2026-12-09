@@ -117,6 +117,24 @@ def pivots_low(bars):
     return idx
 
 
+def high_lock(bars):
+    """Règle des sommets (version BUY) : si le dernier sommet est plus bas que le
+    précédent, on bloque les signaux jusqu'à ce qu'un prix dépasse le sommet précédent.
+    Retourne le niveau à dépasser, ou None si rien n'est bloqué."""
+    last_pivot, lock = None, None
+    for t in range(len(bars)):
+        i = t - PIVOT
+        if i >= PIVOT:
+            h = bars[i]["h"]
+            if all(h > bars[i - j]["h"] and h >= bars[i + j]["h"] for j in range(1, PIVOT + 1)):
+                if last_pivot is not None and h < last_pivot and lock is None:
+                    lock = last_pivot
+                last_pivot = h
+        if lock is not None and bars[t]["h"] > lock:
+            lock = None
+    return lock
+
+
 def find_fib(bars):
     """1ère confirmation : le prix est entré dans la zone 56-74 d'un mouvement >= 20 pts."""
     t = len(bars) - 1
@@ -203,7 +221,13 @@ def main():
         print("Prix du mauvais côté de la MA200 : pas de signal.")
         return
 
-    bars = (m15 if state == 1 else mirror(m15))[-250:]
+    full = m15 if state == 1 else mirror(m15)
+    lock = high_lock(full[-600:])
+    if lock is not None:
+        print("Sommet plus bas que le précédent : attente d'un dépassement de %.2f." % (state * lock))
+        return
+
+    bars = full[-250:]
     fib = find_fib(bars)
     if not fib:
         print("Pas de zone Fibonacci 56-74 validée.")
