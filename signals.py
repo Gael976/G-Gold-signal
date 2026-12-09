@@ -1,6 +1,7 @@
 """
 Signaux XAUUSD -> Telegram (aucune dépendance externe, Python 3 standard).
-Stratégie : MA200 M15/H1, structure sommets/creux, zone Fibonacci 56-74, RSI + bougies.
+Stratégie : MA200 M15/H1, structure sommets/creux, zone Fibonacci 56-74,
+RSI + bougies de confirmation, gestion de l'imbalance.
 1 point = 1,00 $ sur l'or.
 """
 import os, json, urllib.request, urllib.parse
@@ -14,11 +15,14 @@ RSI_MA_LEN = 14         # moyenne mobile (SMA) du RSI
 DOJI_RATIO = 0.45       # doji : corps <= 45 % de la bougie
 MIN_SWING = 20.0        # élan minimum pour mesurer le Fibonacci (points)
 FIB_LO, FIB_HI = 0.56, 0.74
-FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1
-FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1
+FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1 (mèche comprise)
+FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1 (mèche comprise)
 SWING_MIN = 10.0        # taille minimale d'un « mouvement » (sommet ou creux), en points
-BARS_AFTER_LOW = 8      # le signal doit venir dans les 8 bougies (2 h) après le creux du repli
 CROSS_WINDOW = 3        # le croisement RSI doit dater de 3 bougies max
+IMBALANCE_MIN = 4.0     # au-delà : on attend que le vide soit comblé avant le signal
+FILL_RATIO = 0.5        # il suffit que la mèche comble la moitié du vide
+CONTINUE_PTS = 15.0     # si le mouvement continue de 15 points sans combler : on recommence au Fibonacci
+SCAN_BARS = 60          # nombre de bougies M15 relues à chaque lancement
 COOLDOWN_BARS = 4       # pas 2 signaux de même sens à moins de 4 bougies M15
 STATE_FILE = "last_signal.json"
 # ================================================
@@ -81,10 +85,15 @@ def trend_h1(h1):
 
 
 def replay_trend(m15, ma15, h1, h1tr):
-    """Rejoue l'historique : tendance M15 (1 haussier, -1 baissier) avec cassures validées.
-    Retourne aussi `start` : index de la bougie où le marché actuel a commencé
-    (cassure validée), ou None si aucune cassure dans l'historique."""
-    state, j, h, start = None, -1, None, None
+    """Rejoue l'historique bougie par bougie.
+    Pour chaque bougie : tendance M15 (1 haussier, -1 baissier), tendance H1, et `start`
+    = index de la bougie où le marché actuel a commencé (cassure validée), ou None.
+    La cassure compte dès que la MÈCHE dépasse 21 points (contre la H1) ou 11 points (avec la H1)
+    de la MA200. Si une bougie franchit les deux seuils, on suppose que la mèche opposée à sa
+    couleur s'est formée en premier (bas d'une bougie haussière, haut d'une bougie baissière)."""
+    n = len(m15)
+    states, hdirs, starts = [None] * n, [None] * n, [None] * n
+    state, j, start = None, -1, None
     for i, b in enumerate(m15):
         if ma15[i] is None:
             continue
@@ -92,15 +101,20 @@ def replay_trend(m15, ma15, h1, h1tr):
         while j + 1 < len(h1) and h1[j + 1]["t"] + timedelta(hours=1) <= close_time:
             j += 1
         h = h1tr[j] if j >= 0 else None
-        d = b["c"] - ma15[i]
+        ma = ma15[i]
         if state is None:
-            state = 1 if d > 0 else -1
-            continue
-        new = -state
-        thr = FLIP_AGAINST_H1 if (h is None or new != h) else FLIP_WITH_H1
-        if (state == 1 and d < -thr) or (state == -1 and d > thr):
-            state, start = new, i
-    return state, h, start
+            state = 1 if b["c"] > ma else -1
+        else:
+            order = ("l", "h") if b["c"] >= b["o"] else ("h", "l")
+            for side in order:
+                new = -state
+                thr = FLIP_AGAINST_H1 if (h is None or new != h) else FLIP_WITH_H1
+                if state == 1 and side == "l" and ma - b["l"] >= thr:
+                    state, start = -1, i
+                elif state == -1 and side == "h" and b["h"] - ma >= thr:
+                    state, start = 1, i
+        states[i], hdirs[i], starts[i] = state, h, start
+    return states, hdirs, starts
 
 
 def mirror(bars):
@@ -110,7 +124,7 @@ def mirror(bars):
 
 
 def zigzag(bars, sw=SWING_MIN):
-    """Détecte les sommets (H) et creux (L) des mouvements d'au moins `sw` points.
+    """Détecte les sommets (H) et creux (L) des mouvements d'au moins `sw` points (mèches).
     Liste [index, prix, 'H'/'L'] ; le dernier point est provisoire (extrême en cours)."""
     pts, direction, hi, lo = [], 0, 0, 0
     for i, b in enumerate(bars):
@@ -141,22 +155,23 @@ def zigzag(bars, sw=SWING_MIN):
     return pts
 
 
-def setup(bars, start):
+def setup(bars, start, cancel=-1):
     """Structure + 1ère confirmation (version BUY). Retourne (infos, None) ou (None, raison).
-    Mouvement k = (sommet H_k, creux L_k du repli qui suit). Le repli en cours est comparé
-    au mouvement précédent (H_k-1, L_k-1) : il faut H_k > H_k-1 ET L_k > L_k-1.
-    Le Fibonacci se mesure sur l'élan L_k-1 -> H_k (au moins 20 points)."""
+    Mouvement k = (sommet H_k, creux L_k du repli qui suit). Le repli est comparé au mouvement
+    précédent (H_k-1, L_k-1) : il faut H_k > H_k-1 ET L_k > L_k-1.
+    Fibonacci : élan L_k-1 -> H_k (20 points minimum) ; il suffit qu'une partie d'une bougie
+    (mèche comprise) touche la zone 56-74 %. Le repli ne doit pas passer sous le départ de l'élan.
+    `start` : début du marché actuel (cassure validée) ; `cancel` : index d'une annulation."""
     pts = zigzag(bars)
-    t = len(bars) - 1
     core = pts if pts and pts[-1][2] == "L" else pts[:-1]
     if len(core) < 3:
         return None, "Pas assez de mouvements détectés."
     Lk, Hk, Lp = core[-1], core[-2], core[-3]
     Hp = core[-4] if len(core) >= 4 else None
-    if pts[-1][2] == "H" and pts[-1][1] > Hk[1]:
-        return None, "Le prix a déjà dépassé le sommet : plus de repli à jouer."
-    if t - Lk[0] > BARS_AFTER_LOW:
-        return None, "Le creux du repli est trop ancien."
+    if Lk[0] <= cancel:
+        return None, "Nouveau repli nécessaire (on recommence au Fibonacci après une annulation)."
+    if start is not None and Lk[0] <= start:
+        return None, "Le repli appartient à l'ancien marché (avant la cassure validée)."
     R = Hk[1] - Lp[1]
     if R < MIN_SWING:
         return None, "Élan de %.1f points : moins de %.0f." % (R, MIN_SWING)
@@ -165,7 +180,6 @@ def setup(bars, start):
     lo, hi = Hk[1] - FIB_HI * R, Hk[1] - FIB_LO * R
     if Lk[1] > hi:
         return None, "Le repli n'a pas atteint la zone Fibonacci 56-74 %."
-    # Logique sommets / creux de plus en plus hauts
     dans_le_marche = Hp is not None and (start is None or Hp[0] >= start)
     if dans_le_marche:
         if not (Hk[1] > Hp[1] and Lk[1] > Lp[1]):
@@ -173,12 +187,14 @@ def setup(bars, start):
                           "(précédent %.2f)." % (Hk[1], Hp[1], Lk[1], Lp[1]))
     elif start is None:
         return None, "Historique insuffisant pour juger la structure."
-    # sinon : 1er mouvement du nouveau marché après cassure validée -> autorisé
     return {"H": Hk[1], "L": Lk[1], "Lp": Lp[1], "R": R, "lo": lo, "hi": hi}, None
 
 
 def pattern(bars):
-    """Doji + bougie de confirmation, avalement, ou 2 bougies de confirmation (version BUY)."""
+    """2ème confirmation (version BUY) : doji + bougie de confirmation, avalement, ou
+    2 bougies de confirmation. Retourne (nom, imbalance) ou None.
+    Imbalance = vide entre les mèches des deux bougies concernées : bas de la bougie de
+    confirmation moins haut de la bougie précédente (0 s'il n'y a pas de vide)."""
     a, b, c = bars[-3], bars[-2], bars[-1]
     body = lambda x: x["c"] - x["o"]
 
@@ -188,13 +204,103 @@ def pattern(bars):
 
     if body(c) <= 0:
         return None
+    imb = max(0.0, c["l"] - b["h"])
     if doji(b):
-        return "doji + bougie de confirmation"
+        return "doji + bougie de confirmation", imb
     if body(b) < 0 and c["c"] >= b["o"] and c["o"] <= b["c"]:
-        return "avalement"
+        return "avalement", imb
     if body(b) > 0 and body(a) < 0 and body(b) + body(c) > -body(a):
-        return "2 bougies de confirmation"
+        return "2 bougies de confirmation", imb
     return None
+
+
+def evaluate(ctx, p, cancel, verbose=False):
+    """Toutes les conditions à la bougie p. Retourne (infos, None) ou (None, raison)."""
+    st, ma = ctx["states"][p], ctx["ma"][p]
+    if st is None or ma is None:
+        return None, "Pas assez d'historique."
+    if st * (ctx["closes"][p] - ma) <= 0:
+        return None, "Prix du mauvais côté de la MA200 : pas de signal."
+    ob = ctx["orient"][st][:p + 1]
+    fib = None
+    if verbose:
+        fib, why = setup(ob, ctx["starts"][p], cancel)
+        if not fib:
+            return None, why
+    pat = pattern(ob) if p >= 2 else None
+    if not pat:
+        return None, "Structure et Fibonacci validés, mais pas de figure de confirmation." if verbose \
+            else "Pas de figure de confirmation."
+    name, imb = pat
+    r, rm = ctx["rsi"], ctx["rsima"]
+    rel = lambda k: st * (r[k] - rm[k]) if (r[k] is not None and rm[k] is not None) else 0
+    if rel(p) <= 0:
+        return None, "RSI pas dans le sens de la tendance."
+    cross = any(rel(p - k) > 0 and rel(p - k - 1) <= 0 for k in range(CROSS_WINDOW))
+    kind = "A : croisement RSI / sa moyenne" if cross else "B : RSI aligné"
+    if fib is None:
+        fib, why = setup(ob, ctx["starts"][p], cancel)
+        if not fib:
+            return None, why
+    return {"state": st, "pattern": name, "imb": imb, "kind": kind, "fib": fib, "p": p,
+            "top": ob[p]["l"], "bottom": ob[p - 1]["h"], "filled": False}, None
+
+
+def scan(ctx, t):
+    """Relit les dernières bougies dans l'ordre. Retourne (signal ou None, note).
+    - imbalance <= 4 points : signal dès la figure de confirmation.
+    - imbalance > 4 points : on attend qu'une mèche comble au moins la moitié du vide ;
+      si le prix continue de 15 points sans combler, on annule et on recommence au Fibonacci."""
+    pending, cancel, found, note = None, -1, None, ""
+    for p in range(max(2, t - SCAN_BARS), t + 1):
+        st = ctx["states"][p]
+        if pending is not None:
+            if st != pending["state"]:
+                pending, cancel = None, p
+                continue
+            b = ctx["orient"][st][p]
+            top, bottom = pending["top"], pending["bottom"]
+            fills = b["l"] <= top - FILL_RATIO * (top - bottom)
+            goes = b["h"] >= top + CONTINUE_PTS
+            if not fills and not goes:
+                if p == t:
+                    note = "Imbalance de %.1f pts en attente de remplissage (vide %.2f - %.2f)." % (
+                        pending["imb"], st * bottom, st * top)
+                continue
+            if fills and (not goes or b["c"] > b["o"]):
+                # On garde le repli et le Fibonacci validés à la figure de confirmation :
+                # il faut seulement que la tendance tienne, que le prix reste du bon côté de
+                # la MA200 et que la mèche ne passe pas sous le départ de l'élan.
+                ma = ctx["ma"][p]
+                ok = (ma is not None and st * (ctx["closes"][p] - ma) > 0
+                      and b["l"] > pending["fib"]["Lp"])
+                if ok:
+                    ev = dict(pending)
+                    ev.update({"filled": True, "p": p})
+                    if p == t:
+                        found = ev
+                else:
+                    cancel = p
+                    if p == t:
+                        note = "Vide comblé mais le setup n'est plus valide : on recommence au Fibonacci."
+                pending = None
+            else:
+                pending, cancel = None, p
+                if p == t:
+                    note = "Le mouvement a continué de %.0f points sans combler le vide : on recommence au Fibonacci." % CONTINUE_PTS
+            continue
+        ev, why = evaluate(ctx, p, cancel, verbose=(p == t))
+        if ev is None:
+            if p == t:
+                note = why
+            continue
+        if ev["imb"] > IMBALANCE_MIN:
+            pending = ev
+            if p == t:
+                note = "Imbalance de %.1f pts : on attend qu'une mèche comble la moitié du vide." % ev["imb"]
+        elif p == t:
+            found = ev
+    return found, note
 
 
 def telegram(text):
@@ -219,49 +325,35 @@ def main():
 
     m15 = closed_only(fetch("15min", 2500), timedelta(minutes=15))
     h1 = closed_only(fetch("1h", 1000), timedelta(hours=1))
-    last = m15[-1]
+    t = len(m15) - 1
+    last = m15[t]
     if datetime.now(timezone.utc) - (last["t"] + timedelta(minutes=15)) > timedelta(minutes=40):
         print("Marché fermé / données anciennes, rien à faire.")
         return
 
     closes = [b["c"] for b in m15]
     ma15 = sma(closes, MA_LEN)
-    state, h1dir, start = replay_trend(m15, ma15, h1, trend_h1(h1))
-    if state is None or ma15[-1] is None:
+    states, hdirs, starts = replay_trend(m15, ma15, h1, trend_h1(h1))
+    state = states[t]
+    if state is None or ma15[t] is None:
         print("Pas assez d'historique.")
         return
-
-    ma = ma15[-1]
-    price = last["c"]
-    side = "BUY" if state == 1 else "SELL"
-    print("%s | prix %.2f | MA200 %.2f | tendance M15 %s | H1 %s" % (
-        last["t"], price, ma, side, {1: "haussier", -1: "baissier", None: "?"}[h1dir]))
-
-    # Règle 2 : BUY seulement au-dessus de la MA200, SELL seulement en dessous
-    if state * (price - ma) <= 0:
-        print("Prix du mauvais côté de la MA200 : pas de signal.")
-        return
-
-    bars = m15 if state == 1 else mirror(m15)
-    fib, why = setup(bars, start)
-    if not fib:
-        print(why)
-        return
-    pat = pattern(bars)
-    if not pat:
-        print("Structure et Fibonacci validés, mais pas de figure de confirmation.")
-        return
-
     r = rsi(closes, RSI_LEN)
     rm = sma(r, RSI_MA_LEN)
-    if r[-1] is None or rm[-1] is None:
+    ctx = {"closes": closes, "ma": ma15, "rsi": r, "rsima": rm, "states": states,
+           "starts": starts, "orient": {1: m15, -1: mirror(m15)}}
+
+    ma, price = ma15[t], last["c"]
+    side = "BUY" if state == 1 else "SELL"
+    h1dir = hdirs[t]
+    h1txt = {1: "haussier", -1: "baissier", None: "?"}[h1dir]
+    print("%s | prix %.2f | MA200 %.2f | tendance M15 %s | H1 %s" % (
+        last["t"], price, ma, side, h1txt))
+
+    ev, note = scan(ctx, t)
+    if not ev:
+        print(note)
         return
-    rel = lambda k: state * (r[k] - rm[k])
-    if rel(-1) <= 0:
-        print("RSI pas dans le sens de la tendance.")
-        return
-    cross = any(rel(-k) > 0 and rel(-k - 1) <= 0 for k in range(1, CROSS_WINDOW + 1))
-    kind = "A : croisement RSI / sa moyenne" if cross else "B : RSI aligné"
 
     # Anti-doublon
     st = load_state()
@@ -272,19 +364,26 @@ def main():
             print("Signal déjà envoyé récemment.")
             return
 
+    fib = ev["fib"]
     z = sorted([state * fib["lo"], state * fib["hi"]])
     emoji = "🟢" if side == "BUY" else "🔴"
+    vide = ""
+    if ev["imb"] > IMBALANCE_MIN:
+        vide = "Imbalance : %.1f pts, comblée au moins à moitié\n" % ev["imb"]
+    elif ev["imb"] > 0:
+        vide = "Imbalance : %.1f pts (sous le seuil de %.0f)\n" % (ev["imb"], IMBALANCE_MIN)
     msg = ("%s SIGNAL %s XAUUSD\n"
            "Prix : %.2f (clôture M15 %s UTC)\n"
            "MA200 M15 : %.2f | H1 : %s\n"
-           "Mouvement : sommet %.2f, creux %.2f (élan %.1f pts depuis %.2f)\n"
+           "Mouvement : %s %.2f, %s %.2f (élan %.1f pts depuis %.2f)\n"
            "Zone Fibo 56-74 : %.2f - %.2f\n"
+           "%s"
            "Confirmation %s : %s\n"
            "RSI : %.1f / sa moyenne %.1f") % (
-        emoji, side, price, last["t"].strftime("%d/%m %H:%M"), ma,
-        {1: "haussier", -1: "baissier", None: "?"}[h1dir],
-        state * fib["H"], state * fib["L"], fib["R"], state * fib["Lp"],
-        z[0], z[1], kind, pat, r[-1], rm[-1])
+        emoji, side, price, last["t"].strftime("%d/%m %H:%M"), ma, h1txt,
+        "sommet" if state == 1 else "creux", state * fib["H"],
+        "creux" if state == 1 else "sommet", state * fib["L"], fib["R"], state * fib["Lp"],
+        z[0], z[1], vide, ev["kind"], ev["pattern"], r[t], rm[t])
     telegram(msg)
     st[side] = last["t"].isoformat()
     with open(STATE_FILE, "w") as f:
@@ -294,3 +393,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
