@@ -17,7 +17,8 @@ MIN_SWING = 20.0        # élan minimum pour mesurer le Fibonacci (points)
 FIB_LO, FIB_HI = 0.56, 0.74
 FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1 (mèche comprise)
 FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1 (mèche comprise)
-RETRACE_SPLIT = 0.5     # un repli de 50 % ou plus du mouvement en cours le termine (en dessous : même mouvement)
+RETRACE_SPLIT = 0.40    # un repli qui entre dans la zone 40-50 % (donc dès 40 %) du mouvement le termine
+MAX_MOVE = 50.0         # aucun mouvement ne dépasse 50 points : au-delà, il est coupé en deux mouvements
 CHART_OFFSET_H = 2      # heure de votre graphique (GMT+2) pour l'affichage dans le journal
 CROSS_WINDOW = 3        # le croisement RSI doit dater de 3 bougies max
 IMBALANCE_MIN = 4.0     # au-delà : on attend que le vide soit comblé avant le signal
@@ -126,11 +127,16 @@ def mirror(bars):
             for b in bars]
 
 
-def zigzag(bars, ratio=RETRACE_SPLIT):
-    """Repère les sommets (H) et creux (L) des mouvements, SANS seuil en points ni en bougies.
-    Un mouvement va de son point de départ à son extrême en cours. Un repli (mèches comprises)
-    qui atteint `ratio` (50 %) du mouvement le termine : le repli devient un nouveau mouvement
-    qui part de l'extrême. En dessous de 50 %, le mouvement continue (même mouvement).
+def zigzag(bars, ratio=RETRACE_SPLIT, cap=MAX_MOVE):
+    """Repère les sommets (H) et creux (L) des mouvements, SANS seuil de bougies.
+    - Un mouvement va de son point de départ à son extrême en cours.
+    - Un repli (mèches comprises) qui atteint `ratio` (40 %) du mouvement le termine : le repli
+      devient un nouveau mouvement. En dessous de 40 %, c'est le même mouvement.
+    - Aucun mouvement ne dépasse `cap` (50 points). Si le prix continue après la bougie qui
+      atteint 50 points (sans repli de 40 %), le mouvement est coupé : le suivant commence à
+      l'extrême atteint par cette bougie et se poursuit avec la bougie suivante.
+    Juste après une coupure, le recul qui termine le nouveau mouvement se mesure au moins sur
+    40 % de 50 points, pour ne pas compter de simples soubresauts.
     Liste [index, prix, 'H'/'L'] ; le dernier point est l'extrême en cours (provisoire)."""
     if not bars:
         return []
@@ -144,25 +150,37 @@ def zigzag(bars, ratio=RETRACE_SPLIT):
         pts, up, first = [[hi_i, bars[hi_i]["h"], "H"], [lo_i, bars[lo_i]["l"], "L"]], False, lo_i + 1
     else:
         pts, up, first = [[0, bars[0]["l"], "L"], [0, bars[0]["h"], "H"]], True, 1
+    capped, cap_i, floor = None, 0, 0.0   # coupure en attente / index de la bougie / taille minimale de référence
     for i in range(first, len(bars)):
         b = bars[i]
         # ordre des mèches dans la bougie : bas d'abord si haussière, haut d'abord si baissière
         ticks = (("l", b["l"]), ("h", b["h"])) if b["c"] >= b["o"] else (("h", b["h"]), ("l", b["l"]))
         for kind, price in ticks:
             start, ext = pts[-2][1], pts[-1][1]
-            size = abs(ext - start)
+            ref = max(abs(ext - start), floor)
             if up:
-                if kind == "h" and price > ext:
-                    pts[-1] = [i, price, "H"]
-                elif kind == "l" and size > 0 and ext - price >= ratio * size:
-                    pts.append([i, price, "L"])
-                    up = False
+                progress = kind == "h" and price > ext
+                counter = ext - price if kind == "l" else 0.0
+                top, opp = "H", "L"
             else:
-                if kind == "l" and price < ext:
-                    pts[-1] = [i, price, "L"]
-                elif kind == "h" and size > 0 and price - ext >= ratio * size:
-                    pts.append([i, price, "H"])
-                    up = True
+                progress = kind == "l" and price < ext
+                counter = price - ext if kind == "h" else 0.0
+                top, opp = "L", "H"
+            if progress:
+                if capped is not None:
+                    # le mouvement de 50 points est fini ; le suivant démarre à son extrême
+                    pts.append([cap_i, ext, opp])
+                    pts.append([i, price, top])
+                    floor, capped = capped, None
+                else:
+                    pts[-1] = [i, price, top]
+            elif ref > 0 and counter >= ratio * ref:
+                pts.append([i, price, opp])
+                up = not up
+                floor, capped = 0.0, None
+            start, ext = pts[-2][1], pts[-1][1]
+            if capped is None and abs(ext - start) >= cap:
+                capped, cap_i = abs(ext - start), i
     return pts
 
 
@@ -421,19 +439,4 @@ def main():
     fib = ev["fib"]
     z = sorted([state * fib["lo"], state * fib["hi"]])
     print("Détails du signal : prix %.2f | mouvement %s %.2f, %s %.2f (élan %.1f pts depuis %.2f) | "
-          "zone Fibo %.2f - %.2f | imbalance %.1f | confirmation %s : %s | RSI %.1f / %.1f" % (
-              price, "sommet" if state == 1 else "creux", state * fib["H"],
-              "creux" if state == 1 else "sommet", state * fib["L"], fib["R"], state * fib["Lp"],
-              z[0], z[1], ev["imb"], ev["kind"], ev["pattern"], r[t], rm[t]))
-    message = "%s GOLD" % side
-    telegram(message)
-    callmebot(message)
-    st[side] = last["t"].isoformat()
-    with open(STATE_FILE, "w") as f:
-        json.dump(st, f)
-    print("Signal envoyé :", side)
-
-
-if __name__ == "__main__":
-    main()
-                               
+          "zone Fibo %.2f - %.2f | imbalance %.1f | confirmation %s : %s 
