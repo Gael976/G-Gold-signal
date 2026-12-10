@@ -1,9 +1,4 @@
-"""
-Signaux XAUUSD -> Telegram (aucune dépendance externe, Python 3 standard).
-Stratégie : MA200 M15/H1, structure sommets/creux, zone Fibonacci 56-74,
-RSI + bougies de confirmation, gestion de l'imbalance.
-1 point = 1,00 $ sur l'or.
-"""
+"""Signaux XAUUSD -> Telegram + appel. Python 3 standard, aucune dépendance. 1 point = 1 $."""
 import os, json, urllib.request, urllib.parse
 from datetime import datetime, timedelta, timezone
 
@@ -15,20 +10,20 @@ RSI_MA_LEN = 14         # moyenne mobile (SMA) du RSI
 DOJI_RATIO = 0.45       # doji : corps <= 45 % de la bougie
 MIN_SWING = 20.0        # élan minimum pour mesurer le Fibonacci (points)
 FIB_LO, FIB_HI = 0.56, 0.74
-FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1 (mèche comprise)
-FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1 (mèche comprise)
-RETRACE_SPLIT = 0.40    # un repli qui entre dans la zone 40-50 % (donc dès 40 %) du mouvement le termine
-MAX_MOVE = 50.0         # aucun mouvement ne dépasse 50 points : au-delà, il est coupé en deux mouvements
-CHART_OFFSET_H = 2      # heure de votre graphique (GMT+2) pour l'affichage dans le journal
+FLIP_AGAINST_H1 = 21.0  # cassure contre la H1 (mèche comprise)
+FLIP_WITH_H1 = 11.0     # cassure avec la H1 (mèche comprise)
+RETRACE_SPLIT = 0.40    # un repli de 40 % termine le mouvement
+MAX_MOVE = 50.0         # aucun mouvement au-delà de 50 points (coupure)
+CHART_OFFSET_H = 2      # heure de votre graphique (journal)
 CROSS_WINDOW = 3        # le croisement RSI doit dater de 3 bougies max
-IMBALANCE_MIN = 4.0     # au-delà : on attend que le vide soit comblé avant le signal
-FILL_RATIO = 0.5        # il suffit que la mèche comble la moitié du vide
-CONTINUE_PTS = 15.0     # si le mouvement continue de 15 points sans combler : on recommence au Fibonacci
-SCAN_BARS = 60          # nombre de bougies M15 relues à chaque lancement
-COOLDOWN_BARS = 4       # pas 2 signaux de même sens à moins de 4 bougies M15
+IMBALANCE_MIN = 4.0     # au-delà : attendre le remplissage du vide
+FILL_RATIO = 0.5        # la mèche doit combler la moitié du vide
+CONTINUE_PTS = 15.0     # +15 pts sans combler : on recommence au Fibonacci
+SCAN_BARS = 60          # bougies relues à chaque lancement
+COOLDOWN_BARS = 4       # anti-doublon (bougies M15)
 STATE_FILE = "last_signal.json"
-CALL_LANG = "en-GB-Standard-B"   # voix de l'appel (le texte est en anglais : « BUY GOLD »)
-CALL_REPEAT = 2                  # nombre de fois où la voix répète le message
+CALL_LANG = "en-GB-Standard-B"   # voix de l'appel
+CALL_REPEAT = 2                  # répétitions de la voix
 # ================================================
 
 
@@ -89,12 +84,7 @@ def trend_h1(h1):
 
 
 def replay_trend(m15, ma15, h1, h1tr):
-    """Rejoue l'historique bougie par bougie.
-    Pour chaque bougie : tendance M15 (1 haussier, -1 baissier), tendance H1, et `start`
-    = index de la bougie où le marché actuel a commencé (cassure validée), ou None.
-    La cassure compte dès que la MÈCHE dépasse 21 points (contre la H1) ou 11 points (avec la H1)
-    de la MA200. Si une bougie franchit les deux seuils, on suppose que la mèche opposée à sa
-    couleur s'est formée en premier (bas d'une bougie haussière, haut d'une bougie baissière)."""
+    """Tendance M15 bougie par bougie. Cassure validée dès que la mèche dépasse 21 pts (contre la H1) ou 11 pts (avec la H1) de la MA200. `start` = bougie du début du marché actuel."""
     n = len(m15)
     states, hdirs, starts = [None] * n, [None] * n, [None] * n
     state, j, start = None, -1, None
@@ -122,25 +112,16 @@ def replay_trend(m15, ma15, h1, h1tr):
 
 
 def mirror(bars):
-    """Miroir des prix : on code uniquement la logique BUY (SELL = miroir)."""
+    """Miroir des prix : on code la logique BUY, SELL en est le miroir."""
     return [{"t": b["t"], "o": -b["o"], "h": -b["l"], "l": -b["h"], "c": -b["c"]}
             for b in bars]
 
 
 def zigzag(bars, ratio=RETRACE_SPLIT, cap=MAX_MOVE):
-    """Repère les sommets (H) et creux (L) des mouvements, SANS seuil de bougies.
-    - Un mouvement va de son point de départ à son extrême en cours.
-    - Un repli (mèches comprises) qui atteint `ratio` (40 %) du mouvement le termine : le repli
-      devient un nouveau mouvement. En dessous de 40 %, c'est le même mouvement.
-    - Aucun mouvement ne dépasse `cap` (50 points). Si le prix continue après la bougie qui
-      atteint 50 points (sans repli de 40 %), le mouvement est coupé : le suivant commence à
-      l'extrême atteint par cette bougie et se poursuit avec la bougie suivante.
-    Juste après une coupure, le recul qui termine le nouveau mouvement se mesure au moins sur
-    40 % de 50 points, pour ne pas compter de simples soubresauts.
-    Liste [index, prix, 'H'/'L'] ; le dernier point est l'extrême en cours (provisoire)."""
+    """Sommets (H) et creux (L) des mouvements, sans seuil de bougies. Un repli de 40 % du mouvement le termine ; aucun mouvement ne dépasse 50 points (coupure). Liste [index, prix, type] ; le dernier point est provisoire."""
     if not bars:
         return []
-    # Départ : premier mouvement repéré sur les 20 premières bougies (seulement pour amorcer)
+    # Amorçage : premier mouvement des 20 premières bougies
     n0 = min(len(bars), 20)
     lo_i = min(range(n0), key=lambda k: bars[k]["l"])
     hi_i = max(range(n0), key=lambda k: bars[k]["h"])
@@ -153,7 +134,7 @@ def zigzag(bars, ratio=RETRACE_SPLIT, cap=MAX_MOVE):
     capped, cap_i, floor = None, 0, 0.0   # coupure en attente / index de la bougie / taille minimale de référence
     for i in range(first, len(bars)):
         b = bars[i]
-        # ordre des mèches dans la bougie : bas d'abord si haussière, haut d'abord si baissière
+        # ordre des mèches : bas d'abord si haussière, haut d'abord si baissière
         ticks = (("l", b["l"]), ("h", b["h"])) if b["c"] >= b["o"] else (("h", b["h"]), ("l", b["l"]))
         for kind, price in ticks:
             start, ext = pts[-2][1], pts[-1][1]
@@ -185,10 +166,7 @@ def zigzag(bars, ratio=RETRACE_SPLIT, cap=MAX_MOVE):
 
 
 def zstart_for(ctx, p, state):
-    """Index où commence l'analyse des mouvements pour la bougie p.
-    - Après une cassure validée : le point de retournement du marché précédent
-      (son extrême), pour ne compter que les sommets et creux du nouveau marché.
-    - Sans cassure dans l'historique : les 600 dernières bougies."""
+    """Début de l'analyse : point de retournement du marché précédent (ou 600 dernières bougies)."""
     start = ctx["starts"][p]
     if start is None:
         return max(0, p - 600)
@@ -199,12 +177,7 @@ def zstart_for(ctx, p, state):
 
 
 def setup(bars, start, cancel=-1, zstart=0):
-    """Structure + 1ère confirmation (version BUY). Retourne (infos, None) ou (None, raison).
-    Mouvement k = (sommet H_k, creux L_k du repli qui suit). Le repli est comparé au mouvement
-    précédent (H_k-1, L_k-1) : il faut H_k > H_k-1 ET L_k > L_k-1.
-    Fibonacci : élan L_k-1 -> H_k (20 points minimum) ; il suffit qu'une partie d'une bougie
-    (mèche comprise) touche la zone 56-74 %. Le repli ne doit pas passer sous le départ de l'élan.
-    `start` : début du marché actuel (cassure validée) ; `cancel` : index d'une annulation."""
+    """Structure + 1ère confirmation (version BUY). Retourne (infos, None) ou (None, raison). Mouvement = (sommet, creux du repli) : H_k > H_k-1 et L_k > L_k-1 ; Fibonacci 56-74 % sur l'élan L_k-1 -> H_k (20 pts min)."""
     pts = [[i + zstart, pr, ty] for i, pr, ty in zigzag(bars[zstart:])]
     core = pts if pts and pts[-1][2] == "L" else pts[:-1]
     if len(core) < 3:
@@ -234,10 +207,7 @@ def setup(bars, start, cancel=-1, zstart=0):
 
 
 def pattern(bars):
-    """2ème confirmation (version BUY) : doji + bougie de confirmation, avalement, ou
-    2 bougies de confirmation. Retourne (nom, imbalance) ou None.
-    Imbalance = vide entre les mèches des deux bougies concernées : bas de la bougie de
-    confirmation moins haut de la bougie précédente (0 s'il n'y a pas de vide)."""
+    """2ème confirmation (BUY) : doji + bougie, avalement ou 2 bougies. Retourne (nom, imbalance) ; imbalance = bas de la bougie de confirmation - haut de la précédente."""
     a, b, c = bars[-3], bars[-2], bars[-1]
     body = lambda x: x["c"] - x["o"]
 
@@ -291,10 +261,7 @@ def evaluate(ctx, p, cancel, verbose=False):
 
 
 def scan(ctx, t):
-    """Relit les dernières bougies dans l'ordre. Retourne (signal ou None, note).
-    - imbalance <= 4 points : signal dès la figure de confirmation.
-    - imbalance > 4 points : on attend qu'une mèche comble au moins la moitié du vide ;
-      si le prix continue de 15 points sans combler, on annule et on recommence au Fibonacci."""
+    """Relit les dernières bougies. Imbalance <= 4 pts : signal direct ; sinon on attend le remplissage de la moitié du vide, ou annulation si +15 pts sans combler."""
     pending, cancel, found, note = None, -1, None, ""
     for p in range(max(2, t - SCAN_BARS), t + 1):
         st = ctx["states"][p]
@@ -331,7 +298,7 @@ def scan(ctx, t):
             else:
                 pending, cancel = None, p
                 if p == t:
-                    note = "Le mouvement a continué de %.0f points sans combler le vide : on recommence au Fibonacci." % CONTINUE_PTS
+                    note = "+%.0f pts sans combler le vide : on recommence au Fibonacci." % CONTINUE_PTS
             continue
         ev, why = evaluate(ctx, p, cancel, verbose=(p == t))
         if ev is None:
@@ -354,7 +321,7 @@ def telegram(text):
 
 
 def callmebot(text):
-    """Appel vocal Telegram gratuit via CallMeBot (si le secret TG_USER est défini)."""
+    """Appel vocal Telegram gratuit via CallMeBot (si TG_USER est défini)."""
     user = os.environ.get("TG_USER", "").strip()
     if not user:
         print("Appel non configuré (secret TG_USER absent).")
@@ -438,5 +405,19 @@ def main():
 
     fib = ev["fib"]
     z = sorted([state * fib["lo"], state * fib["hi"]])
-    print("Détails du signal : prix %.2f | mouvement %s %.2f, %s %.2f (élan %.1f pts depuis %.2f) | "
-          "zone Fibo %.2f - %.2f | imbalance %.1f | confirmation %s : %s 
+    print("Détails : prix %.2f | sommet/creux %.2f / %.2f | élan %.1f depuis %.2f | "
+          "zone Fibo %.2f - %.2f | imbalance %.1f | %s : %s | RSI %.1f / %.1f" % (
+              price, state * fib["H"], state * fib["L"], fib["R"], state * fib["Lp"],
+              z[0], z[1], ev["imb"], ev["kind"], ev["pattern"], r[t], rm[t]))
+    message = "%s GOLD" % side
+    telegram(message)
+    callmebot(message)
+    st[side] = last["t"].isoformat()
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f)
+    print("Signal envoyé :", side)
+
+
+if __name__ == "__main__":
+    main()
+
