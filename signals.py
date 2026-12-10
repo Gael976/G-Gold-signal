@@ -164,14 +164,28 @@ def zigzag(bars, ratio=RETRACE_SPLIT):
     return pts
 
 
-def setup(bars, start, cancel=-1):
+def zstart_for(ctx, p, state):
+    """Index où commence l'analyse des mouvements pour la bougie p.
+    - Après une cassure validée : le point de retournement du marché précédent
+      (son extrême), pour ne compter que les sommets et creux du nouveau marché.
+    - Sans cassure dans l'historique : les 600 dernières bougies."""
+    start = ctx["starts"][p]
+    if start is None:
+        return max(0, p - 600)
+    prev = ctx["starts"][start - 1] if start > 0 else None
+    lo = max(prev if prev is not None else 0, start - 300)
+    ob = ctx["orient"][state]
+    return min(range(lo, start + 1), key=lambda k: ob[k]["l"])
+
+
+def setup(bars, start, cancel=-1, zstart=0):
     """Structure + 1ère confirmation (version BUY). Retourne (infos, None) ou (None, raison).
     Mouvement k = (sommet H_k, creux L_k du repli qui suit). Le repli est comparé au mouvement
     précédent (H_k-1, L_k-1) : il faut H_k > H_k-1 ET L_k > L_k-1.
     Fibonacci : élan L_k-1 -> H_k (20 points minimum) ; il suffit qu'une partie d'une bougie
     (mèche comprise) touche la zone 56-74 %. Le repli ne doit pas passer sous le départ de l'élan.
     `start` : début du marché actuel (cassure validée) ; `cancel` : index d'une annulation."""
-    pts = zigzag(bars)
+    pts = [[i + zstart, pr, ty] for i, pr, ty in zigzag(bars[zstart:])]
     core = pts if pts and pts[-1][2] == "L" else pts[:-1]
     if len(core) < 3:
         return None, "Pas assez de mouvements détectés."
@@ -231,9 +245,10 @@ def evaluate(ctx, p, cancel, verbose=False):
     if st * (ctx["closes"][p] - ma) <= 0:
         return None, "Prix du mauvais côté de la MA200 : pas de signal."
     ob = ctx["orient"][st][:p + 1]
+    zs = zstart_for(ctx, p, st)
     fib = None
     if verbose:
-        fib, why = setup(ob, ctx["starts"][p], cancel)
+        fib, why = setup(ob, ctx["starts"][p], cancel, zs)
         if not fib:
             return None, why
     pat = pattern(ob) if p >= 2 else None
@@ -248,7 +263,7 @@ def evaluate(ctx, p, cancel, verbose=False):
     cross = any(rel(p - k) > 0 and rel(p - k - 1) <= 0 for k in range(CROSS_WINDOW))
     kind = "A : croisement RSI / sa moyenne" if cross else "B : RSI aligné"
     if fib is None:
-        fib, why = setup(ob, ctx["starts"][p], cancel)
+        fib, why = setup(ob, ctx["starts"][p], cancel, zs)
         if not fib:
             return None, why
     return {"state": st, "pattern": name, "imb": imb, "kind": kind, "fib": fib, "p": p,
@@ -359,7 +374,8 @@ def main():
     print("%s | prix %.2f | MA200 %.2f | tendance M15 %s | H1 %s" % (
         last["t"], price, ma, side, h1txt))
 
-    pts = zigzag(ctx["orient"][state])[-8:]
+    zs = zstart_for(ctx, t, state)
+    pts = [[i + zs, pr, ty] for i, pr, ty in zigzag(ctx["orient"][state][zs:])][-8:]
     desc = []
     for k, (idx, pv, typ) in enumerate(pts):
         real = typ if state == 1 else ("L" if typ == "H" else "H")
@@ -411,4 +427,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-        
+    
