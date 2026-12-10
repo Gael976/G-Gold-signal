@@ -26,6 +26,8 @@ CONTINUE_PTS = 15.0     # si le mouvement continue de 15 points sans combler : o
 SCAN_BARS = 60          # nombre de bougies M15 relues à chaque lancement
 COOLDOWN_BARS = 4       # pas 2 signaux de même sens à moins de 4 bougies M15
 STATE_FILE = "last_signal.json"
+CALL_LANG = "en-GB-Standard-B"   # voix de l'appel (le texte est en anglais : « BUY GOLD »)
+CALL_REPEAT = 2                  # nombre de fois où la voix répète le message
 # ================================================
 
 
@@ -333,6 +335,23 @@ def telegram(text):
     urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=30)
 
 
+def callmebot(text):
+    """Appel vocal Telegram gratuit via CallMeBot (si le secret TG_USER est défini)."""
+    user = os.environ.get("TG_USER", "").strip()
+    if not user:
+        print("Appel non configuré (secret TG_USER absent).")
+        return
+    q = urllib.parse.urlencode({"user": user, "text": text, "lang": CALL_LANG,
+                                "rpt": CALL_REPEAT, "cc": "no"})
+    try:
+        req = urllib.request.Request("https://api.callmebot.com/start.php?" + q,
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            print("Appel CallMeBot demandé (réponse %s)." % r.status)
+    except Exception as e:
+        print("Appel CallMeBot impossible :", e)
+
+
 def load_state():
     try:
         with open(STATE_FILE) as f:
@@ -343,7 +362,8 @@ def load_state():
 
 def main():
     if os.getenv("TEST", "").lower() in ("1", "true"):
-        telegram("✅ Test : le bot de signaux XAUUSD fonctionne.")
+        telegram("TEST GOLD")
+        callmebot("TEST GOLD")
         print("Message de test envoyé.")
         return
 
@@ -400,25 +420,14 @@ def main():
 
     fib = ev["fib"]
     z = sorted([state * fib["lo"], state * fib["hi"]])
-    emoji = "🟢" if side == "BUY" else "🔴"
-    vide = ""
-    if ev["imb"] > IMBALANCE_MIN:
-        vide = "Imbalance : %.1f pts, comblée au moins à moitié\n" % ev["imb"]
-    elif ev["imb"] > 0:
-        vide = "Imbalance : %.1f pts (sous le seuil de %.0f)\n" % (ev["imb"], IMBALANCE_MIN)
-    msg = ("%s SIGNAL %s XAUUSD\n"
-           "Prix : %.2f (clôture M15 %s UTC)\n"
-           "MA200 M15 : %.2f | H1 : %s\n"
-           "Mouvement : %s %.2f, %s %.2f (élan %.1f pts depuis %.2f)\n"
-           "Zone Fibo 56-74 : %.2f - %.2f\n"
-           "%s"
-           "Confirmation %s : %s\n"
-           "RSI : %.1f / sa moyenne %.1f") % (
-        emoji, side, price, last["t"].strftime("%d/%m %H:%M"), ma, h1txt,
-        "sommet" if state == 1 else "creux", state * fib["H"],
-        "creux" if state == 1 else "sommet", state * fib["L"], fib["R"], state * fib["Lp"],
-        z[0], z[1], vide, ev["kind"], ev["pattern"], r[t], rm[t])
-    telegram(msg)
+    print("Détails du signal : prix %.2f | mouvement %s %.2f, %s %.2f (élan %.1f pts depuis %.2f) | "
+          "zone Fibo %.2f - %.2f | imbalance %.1f | confirmation %s : %s | RSI %.1f / %.1f" % (
+              price, "sommet" if state == 1 else "creux", state * fib["H"],
+              "creux" if state == 1 else "sommet", state * fib["L"], fib["R"], state * fib["Lp"],
+              z[0], z[1], ev["imb"], ev["kind"], ev["pattern"], r[t], rm[t]))
+    message = "%s GOLD" % side
+    telegram(message)
+    callmebot(message)
     st[side] = last["t"].isoformat()
     with open(STATE_FILE, "w") as f:
         json.dump(st, f)
@@ -427,4 +436,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+                               
