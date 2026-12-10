@@ -27,6 +27,7 @@ jobs:
           TD_KEY: ${{ secrets.TD_KEY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
+          TG_USER: ${{ secrets.TG_USER }}
           TEST: ${{ github.event.inputs.test }}
         run: python3 signals.py
 
