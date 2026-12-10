@@ -17,7 +17,8 @@ MIN_SWING = 20.0        # élan minimum pour mesurer le Fibonacci (points)
 FIB_LO, FIB_HI = 0.56, 0.74
 FLIP_AGAINST_H1 = 21.0  # cassure de la MA200 M15 CONTRE la tendance H1 (mèche comprise)
 FLIP_WITH_H1 = 11.0     # cassure de la MA200 M15 DANS le sens de la H1 (mèche comprise)
-SWING_MIN = 10.0        # taille minimale d'un « mouvement » (sommet ou creux), en points
+RETRACE_SPLIT = 0.5     # un repli de 50 % ou plus du mouvement en cours le termine (en dessous : même mouvement)
+CHART_OFFSET_H = 2      # heure de votre graphique (GMT+2) pour l'affichage dans le journal
 CROSS_WINDOW = 3        # le croisement RSI doit dater de 3 bougies max
 IMBALANCE_MIN = 4.0     # au-delà : on attend que le vide soit comblé avant le signal
 FILL_RATIO = 0.5        # il suffit que la mèche comble la moitié du vide
@@ -123,35 +124,43 @@ def mirror(bars):
             for b in bars]
 
 
-def zigzag(bars, sw=SWING_MIN):
-    """Détecte les sommets (H) et creux (L) des mouvements d'au moins `sw` points (mèches).
-    Liste [index, prix, 'H'/'L'] ; le dernier point est provisoire (extrême en cours)."""
-    pts, direction, hi, lo = [], 0, 0, 0
-    for i, b in enumerate(bars):
-        if direction == 0:
-            if b["h"] > bars[hi]["h"]:
-                hi = i
-            if b["l"] < bars[lo]["l"]:
-                lo = i
-            if bars[hi]["h"] - bars[lo]["l"] >= sw:
-                if hi > lo:
-                    pts = [[lo, bars[lo]["l"], "L"], [hi, bars[hi]["h"], "H"]]
-                    direction = 1
-                else:
-                    pts = [[hi, bars[hi]["h"], "H"], [lo, bars[lo]["l"], "L"]]
-                    direction = -1
-        elif direction == 1:
-            if b["h"] > pts[-1][1]:
-                pts[-1] = [i, b["h"], "H"]
-            elif pts[-1][1] - b["l"] >= sw:
-                pts.append([i, b["l"], "L"])
-                direction = -1
-        else:
-            if b["l"] < pts[-1][1]:
-                pts[-1] = [i, b["l"], "L"]
-            elif b["h"] - pts[-1][1] >= sw:
-                pts.append([i, b["h"], "H"])
-                direction = 1
+def zigzag(bars, ratio=RETRACE_SPLIT):
+    """Repère les sommets (H) et creux (L) des mouvements, SANS seuil en points ni en bougies.
+    Un mouvement va de son point de départ à son extrême en cours. Un repli (mèches comprises)
+    qui atteint `ratio` (50 %) du mouvement le termine : le repli devient un nouveau mouvement
+    qui part de l'extrême. En dessous de 50 %, le mouvement continue (même mouvement).
+    Liste [index, prix, 'H'/'L'] ; le dernier point est l'extrême en cours (provisoire)."""
+    if not bars:
+        return []
+    # Départ : premier mouvement repéré sur les 20 premières bougies (seulement pour amorcer)
+    n0 = min(len(bars), 20)
+    lo_i = min(range(n0), key=lambda k: bars[k]["l"])
+    hi_i = max(range(n0), key=lambda k: bars[k]["h"])
+    if lo_i < hi_i:
+        pts, up, first = [[lo_i, bars[lo_i]["l"], "L"], [hi_i, bars[hi_i]["h"], "H"]], True, hi_i + 1
+    elif hi_i < lo_i:
+        pts, up, first = [[hi_i, bars[hi_i]["h"], "H"], [lo_i, bars[lo_i]["l"], "L"]], False, lo_i + 1
+    else:
+        pts, up, first = [[0, bars[0]["l"], "L"], [0, bars[0]["h"], "H"]], True, 1
+    for i in range(first, len(bars)):
+        b = bars[i]
+        # ordre des mèches dans la bougie : bas d'abord si haussière, haut d'abord si baissière
+        ticks = (("l", b["l"]), ("h", b["h"])) if b["c"] >= b["o"] else (("h", b["h"]), ("l", b["l"]))
+        for kind, price in ticks:
+            start, ext = pts[-2][1], pts[-1][1]
+            size = abs(ext - start)
+            if up:
+                if kind == "h" and price > ext:
+                    pts[-1] = [i, price, "H"]
+                elif kind == "l" and size > 0 and ext - price >= ratio * size:
+                    pts.append([i, price, "L"])
+                    up = False
+            else:
+                if kind == "l" and price < ext:
+                    pts[-1] = [i, price, "L"]
+                elif kind == "h" and size > 0 and price - ext >= ratio * size:
+                    pts.append([i, price, "H"])
+                    up = True
     return pts
 
 
@@ -350,6 +359,15 @@ def main():
     print("%s | prix %.2f | MA200 %.2f | tendance M15 %s | H1 %s" % (
         last["t"], price, ma, side, h1txt))
 
+    pts = zigzag(ctx["orient"][state])[-8:]
+    desc = []
+    for k, (idx, pv, typ) in enumerate(pts):
+        real = typ if state == 1 else ("L" if typ == "H" else "H")
+        heure = (m15[idx]["t"] + timedelta(hours=CHART_OFFSET_H)).strftime("%d/%m %H:%M")
+        desc.append("%s %.2f (%s)%s" % ("sommet" if real == "H" else "creux", state * pv, heure,
+                                         " en cours" if k == len(pts) - 1 else ""))
+    print("Points détectés (heure GMT+%d) : %s" % (CHART_OFFSET_H, " | ".join(desc)))
+
     ev, note = scan(ctx, t)
     if not ev:
         print(note)
@@ -393,4 +411,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+        
